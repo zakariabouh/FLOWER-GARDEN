@@ -12,7 +12,14 @@ export interface ParticleSystemHandles {
     speedScale?: number,
     spawnGlyph?: boolean,
   ) => void;
-  update: (dt: number, elapsed: number, windX: number, windZ: number, gust: number) => void;
+  update: (
+    dt: number,
+    elapsed: number,
+    windX: number,
+    windZ: number,
+    gust: number,
+    dayFactor: number,
+  ) => void;
   dispose: () => void;
 }
 
@@ -22,9 +29,7 @@ export function createGardenParticles(
 ): ParticleSystemHandles {
   const group = new THREE.Group();
 
-  // ─────────────────────────────────────────────────────────────
-  // 1. Ambient Night Fireflies (Hotaru) — GPU shader animated
-  // ─────────────────────────────────────────────────────────────
+  // 1. Fireflies (Night) -> Sunlit Blossom Pollen & Petal Motes (Morning)
   const ffGeo = new THREE.BufferGeometry();
   const ffPos = new Float32Array(fireflyCount * 3);
   const ffPhase = new Float32Array(fireflyCount);
@@ -74,6 +79,7 @@ export function createGardenParticles(
       uTime: { value: 0 },
       uPixelRatio: { value: Math.min(window.devicePixelRatio, 2) },
       uWind: { value: new THREE.Vector2(0, 0) },
+      uDayFactor: { value: 0 },
       uMap: { value: textures.fireflyMap },
     },
     vertexShader: /* glsl */ `
@@ -84,6 +90,7 @@ export function createGardenParticles(
       uniform float uTime;
       uniform float uPixelRatio;
       uniform vec2 uWind;
+      uniform float uDayFactor;
 
       varying vec3 vColor;
       varying float vAlpha;
@@ -91,15 +98,20 @@ export function createGardenParticles(
       void main() {
         vec3 pos = position;
         float t = uTime * 0.65 + aPhase;
-        pos.x += sin(t * 1.1 + pos.z * 0.4) * 0.55 + uWind.x * 1.4;
-        pos.y += sin(t * 0.85 + aPhase * 2.0) * 0.32;
-        pos.z += cos(t * 0.95 + pos.x * 0.4) * 0.55 + uWind.y * 1.4;
+        pos.x += sin(t * 1.1 + pos.z * 0.4) * 0.55 + uWind.x * 1.8;
+        pos.y += sin(t * 0.85 + aPhase * 2.0) * 0.32 + uDayFactor * sin(t * 0.4) * 0.25;
+        pos.z += cos(t * 0.95 + pos.x * 0.4) * 0.55 + uWind.y * 1.8;
 
-        vColor = aColor;
-        vAlpha = 0.35 + 0.65 * (0.5 + 0.5 * sin(uTime * 1.9 + aPhase * 5.0));
+        vec3 dayTint = mix(vec3(1.0, 0.92, 0.72), vec3(1.0, 0.84, 0.90), fract(aPhase * 3.1));
+        vColor = mix(aColor, dayTint, uDayFactor);
+
+        float nightPulse = 0.35 + 0.65 * (0.5 + 0.5 * sin(uTime * 1.9 + aPhase * 5.0));
+        float dayDrift = 0.28 + 0.22 * sin(uTime * 1.1 + aPhase * 3.0);
+        vAlpha = mix(nightPulse * 0.9, dayDrift * 0.65, uDayFactor);
 
         vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0);
-        gl_PointSize = (28.0 * aScale * uPixelRatio) / max(1.0, -mvPosition.z);
+        float sizeScale = mix(28.0, 20.0, uDayFactor);
+        gl_PointSize = (sizeScale * aScale * uPixelRatio) / max(1.0, -mvPosition.z);
         gl_Position = projectionMatrix * mvPosition;
       }
     `,
@@ -111,7 +123,7 @@ export function createGardenParticles(
       void main() {
         vec4 tex = texture2D(uMap, gl_PointCoord);
         if (tex.a < 0.02) discard;
-        gl_FragColor = vec4(vColor * tex.rgb, tex.a * vAlpha * 0.9);
+        gl_FragColor = vec4(vColor * tex.rgb, tex.a * vAlpha);
       }
     `,
   });
@@ -120,9 +132,7 @@ export function createGardenParticles(
   fireflies.frustumCulled = false;
   group.add(fireflies);
 
-  // ─────────────────────────────────────────────────────────────
-  // 2. Interactive Blossom Embers / Luminous Pollen Bursts
-  // ─────────────────────────────────────────────────────────────
+  // 2. Interactive Blossom Embers / Morning Pollen Bursts
   const burstMax = 1400;
   const bPos = new Float32Array(burstMax * 3);
   const bVel = new Float32Array(burstMax * 3);
@@ -142,18 +152,20 @@ export function createGardenParticles(
     blending: THREE.AdditiveBlending,
     uniforms: {
       uPixelRatio: { value: Math.min(window.devicePixelRatio, 2) },
+      uDayFactor: { value: 0 },
       uMap: { value: textures.fireflyMap },
     },
     vertexShader: /* glsl */ `
       attribute vec3 aColor;
       attribute float aAlpha;
       uniform float uPixelRatio;
+      uniform float uDayFactor;
       varying vec3 vColor;
       varying float vAlpha;
 
       void main() {
-        vColor = aColor;
-        vAlpha = aAlpha;
+        vColor = mix(aColor, vec3(1.0, 0.94, 0.82), uDayFactor * 0.45);
+        vAlpha = aAlpha * mix(1.0, 0.72, uDayFactor);
         vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
         gl_PointSize = (24.0 * uPixelRatio * (0.4 + aAlpha * 0.7)) / max(1.0, -mvPosition.z);
         gl_Position = projectionMatrix * mvPosition;
@@ -176,9 +188,7 @@ export function createGardenParticles(
   bursts.frustumCulled = false;
   group.add(bursts);
 
-  // ─────────────────────────────────────────────────────────────
-  // 3. Subtle Floating Japanese Light Glyphs (Enso / Botanical Crests)
-  // ─────────────────────────────────────────────────────────────
+  // 3. Floating Japanese Light Glyphs (subtle at night, faint shimmer by morning)
   const glyphMax = 44;
   const gPos = new Float32Array(glyphMax * 3);
   const gVelY = new Float32Array(glyphMax);
@@ -198,18 +208,20 @@ export function createGardenParticles(
     blending: THREE.AdditiveBlending,
     uniforms: {
       uPixelRatio: { value: Math.min(window.devicePixelRatio, 2) },
+      uDayFactor: { value: 0 },
       uAtlas: { value: textures.glyphAtlasMap },
     },
     vertexShader: /* glsl */ `
       attribute float aTile;
       attribute float aAlpha;
       uniform float uPixelRatio;
+      uniform float uDayFactor;
       varying float vTile;
       varying float vAlpha;
 
       void main() {
         vTile = aTile;
-        vAlpha = aAlpha;
+        vAlpha = aAlpha * mix(1.0, 0.35, uDayFactor);
         vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
         gl_PointSize = (42.0 * uPixelRatio) / max(1.0, -mvPosition.z);
         gl_Position = projectionMatrix * mvPosition;
@@ -228,7 +240,7 @@ export function createGardenParticles(
         vec2 uv = vec2(gl_PointCoord.x, 1.0 - gl_PointCoord.y) * 0.5 + vec2(col * 0.5, row * 0.5);
         vec4 tex = texture2D(uAtlas, uv);
         if (tex.a < 0.03) discard;
-        gl_FragColor = vec4(vec3(1.0, 0.42, 0.36) * tex.rgb, tex.a * vAlpha * 0.55);
+        gl_FragColor = vec4(vec3(1.0, 0.48, 0.40) * tex.rgb, tex.a * vAlpha * 0.55);
       }
     `,
   });
@@ -268,19 +280,18 @@ export function createGardenParticles(
       bLife[idx] = bMaxLife[idx];
       bAlpha[idx] = 1.0;
 
-      // Crimson, vermilion, and warm pollen gold mix
       const t = Math.random();
       if (t < 0.45) {
         bColor[idx * 3] = 1.0;
-        bColor[idx * 3 + 1] = 0.22;
-        bColor[idx * 3 + 2] = 0.18;
+        bColor[idx * 3 + 1] = 0.28;
+        bColor[idx * 3 + 2] = 0.25;
       } else if (t < 0.8) {
         bColor[idx * 3] = 1.0;
-        bColor[idx * 3 + 1] = 0.62;
-        bColor[idx * 3 + 2] = 0.32;
+        bColor[idx * 3 + 1] = 0.68;
+        bColor[idx * 3 + 2] = 0.36;
       } else {
-        bColor[idx * 3] = 0.88;
-        bColor[idx * 3 + 1] = 0.82;
+        bColor[idx * 3] = 0.92;
+        bColor[idx * 3 + 1] = 0.86;
         bColor[idx * 3 + 2] = 1.0;
       }
     }
@@ -302,13 +313,22 @@ export function createGardenParticles(
   return {
     group,
     emitFlowerBurst,
-    update(dt: number, elapsed: number, windX: number, windZ: number, gust: number) {
+    update(
+      dt: number,
+      elapsed: number,
+      windX: number,
+      windZ: number,
+      gust: number,
+      dayFactor: number,
+    ) {
       const safeDt = Math.min(dt, 0.045);
 
       ffMat.uniforms.uTime.value = elapsed;
       ffMat.uniforms.uWind.value.set(windX, windZ);
+      ffMat.uniforms.uDayFactor.value = dayFactor;
+      bMat.uniforms.uDayFactor.value = dayFactor;
+      gMat.uniforms.uDayFactor.value = dayFactor;
 
-      // Update ember bursts
       let burstDirty = false;
       for (let i = 0; i < burstMax; i++) {
         if (bLife[i] <= 0) continue;
@@ -320,11 +340,14 @@ export function createGardenParticles(
         }
 
         const lifeNorm = bLife[i] / bMaxLife[i];
-        // Air drag + gentle upward drift + wind carry
         const drag = Math.exp(-1.2 * safeDt);
-        bVel[i * 3] = bVel[i * 3] * drag + (windX * 1.1 + Math.sin(elapsed * 2.5 + i) * 0.25) * safeDt;
+        bVel[i * 3] =
+          bVel[i * 3] * drag +
+          (windX * 1.2 + Math.sin(elapsed * 2.5 + i) * 0.25) * safeDt;
         bVel[i * 3 + 1] = bVel[i * 3 + 1] * drag + 0.12 * safeDt;
-        bVel[i * 3 + 2] = bVel[i * 3 + 2] * drag + (windZ * 1.1 + Math.cos(elapsed * 2.3 + i) * 0.25) * safeDt;
+        bVel[i * 3 + 2] =
+          bVel[i * 3 + 2] * drag +
+          (windZ * 1.2 + Math.cos(elapsed * 2.3 + i) * 0.25) * safeDt;
 
         bPos[i * 3] += bVel[i * 3] * safeDt;
         bPos[i * 3 + 1] += bVel[i * 3 + 1] * safeDt;
@@ -339,7 +362,6 @@ export function createGardenParticles(
         (bGeo.attributes.aAlpha as THREE.BufferAttribute).needsUpdate = true;
       }
 
-      // Update floating glyphs
       let glyphDirty = false;
       for (let i = 0; i < glyphMax; i++) {
         if (gLife[i] <= 0) continue;
@@ -362,7 +384,6 @@ export function createGardenParticles(
         (gGeo.attributes.aTile as THREE.BufferAttribute).needsUpdate = true;
       }
 
-      // On strong wind gusts, scatter occasional embers from random spots
       if (gust > 0.35 && Math.random() < gust * 0.6) {
         const rx = (Math.random() - 0.5) * 14;
         const rz = (Math.random() - 0.5) * 14;

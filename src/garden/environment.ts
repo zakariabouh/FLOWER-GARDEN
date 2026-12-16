@@ -5,46 +5,30 @@ import { GardenTextures } from './textures';
 
 export const WATER_LEVEL = -0.08;
 
-/**
- * Computes the winding pond centerline Z for a given X coordinate.
- */
 export function pondCenterZ(x: number): number {
   return Math.sin(x * 0.16 + 0.4) * 2.4 - 1.6;
 }
 
-/**
- * Signed distance to the pond edge (< 0 inside pond, > 0 on banks).
- */
 export function pondSignedDistance(x: number, z: number): number {
   const cz = pondCenterZ(x);
   const width = 2.65 + Math.sin(x * 0.27 - 0.5) * 0.55;
-  // Taper pond gracefully beyond |x| > 16
   const endFade = Math.max(0, (Math.abs(x) - 14.5) * 0.35);
   return Math.abs(z - cz) - width + endFade;
 }
 
-/**
- * Smooth terrain heightfield for the Japanese night garden.
- * Zero discontinuities so every flower, lantern, stone, and silhouette sits flush.
- */
 export function groundHeightAt(x: number, z: number): number {
   const dPond = pondSignedDistance(x, z);
   const distFromOrigin = Math.hypot(x, z);
 
-  // Smooth pond depression
   const pondMask = 1 - THREE.MathUtils.smoothstep(dPond, -1.1, 1.4);
   const pondDepth = -0.44 * pondMask;
 
-  // Undulating mossy garden mounds
   const hills =
     Math.sin(x * 0.19) * Math.cos(z * 0.21) * 0.32 +
     Math.sin(x * 0.41 + z * 0.29) * 0.11 +
     Math.cos(x * 0.08 - z * 0.11) * 0.42;
 
-  // Gentle rise toward distant perimeter ridges
   const outerRim = THREE.MathUtils.smoothstep(distFromOrigin, 15, 34) * 2.3;
-
-  // Flatten slightly near the stepping-stone path and main clearing
   const bankHeight = (hills + 0.22) * (1 - pondMask * 0.85);
   return bankHeight + pondDepth + outerRim;
 }
@@ -54,6 +38,7 @@ export interface WaterRippleUniforms {
   uRippleOrigin: { value: THREE.Vector2 };
   uRippleTime: { value: number };
   uWindTilt: { value: THREE.Vector2 };
+  uDayFactor: { value: number };
 }
 
 export interface GardenEnvironmentHandles {
@@ -62,7 +47,13 @@ export interface GardenEnvironmentHandles {
   lanternLight: THREE.PointLight;
   toriiPosition: THREE.Vector3;
   lanternPosition: THREE.Vector3;
-  update: (elapsed: number, tiltX: number, tiltY: number, pulseIntensity: number) => void;
+  update: (
+    elapsed: number,
+    tiltX: number,
+    tiltY: number,
+    pulseIntensity: number,
+    dayFactor: number,
+  ) => void;
   triggerWaterRipple: (x: number, z: number) => void;
   dispose: () => void;
 }
@@ -75,7 +66,9 @@ function createSkyDome(): THREE.Mesh {
     fog: false,
     uniforms: {
       uTime: { value: 0 },
+      uDayFactor: { value: 0 },
       uMoonDir: { value: new THREE.Vector3(-0.34, 0.36, -0.87).normalize() },
+      uSunDir: { value: new THREE.Vector3(0.55, 0.34, -0.76).normalize() },
     },
     vertexShader: /* glsl */ `
       varying vec3 vWorldDir;
@@ -88,7 +81,9 @@ function createSkyDome(): THREE.Mesh {
     fragmentShader: /* glsl */ `
       varying vec3 vWorldDir;
       uniform float uTime;
+      uniform float uDayFactor;
       uniform vec3 uMoonDir;
+      uniform vec3 uSunDir;
 
       float hash(vec3 p) {
         p = fract(p * 0.3183099 + 0.1);
@@ -96,39 +91,94 @@ function createSkyDome(): THREE.Mesh {
         return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
       }
 
+      float hash2(vec2 p) {
+        return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+      }
+
+      float noise2(vec2 p) {
+        vec2 i = floor(p);
+        vec2 f = fract(p);
+        vec2 u = f * f * (3.0 - 2.0 * f);
+        return mix(
+          mix(hash2(i), hash2(i + vec2(1.0, 0.0)), u.x),
+          mix(hash2(i + vec2(0.0, 1.0)), hash2(i + vec2(1.0, 1.0)), u.x),
+          u.y
+        );
+      }
+
+      float fbm(vec2 p) {
+        float v = 0.0;
+        float a = 0.5;
+        for (int i = 0; i < 4; i++) {
+          v += a * noise2(p);
+          p *= 2.04;
+          a *= 0.5;
+        }
+        return v;
+      }
+
       void main() {
         vec3 dir = normalize(vWorldDir);
         float h = clamp(dir.y, 0.0, 1.0);
 
-        // Midnight black -> deep indigo -> subtle violet horizon mist
-        vec3 zenith = vec3(0.012, 0.014, 0.032);
-        vec3 midSky = vec3(0.035, 0.038, 0.082);
-        vec3 horizon = vec3(0.085, 0.055, 0.115);
+        // Night sky palette
+        vec3 nightZenith = vec3(0.012, 0.016, 0.038);
+        vec3 nightMid = vec3(0.036, 0.042, 0.095);
+        vec3 nightHorizon = vec3(0.088, 0.062, 0.125);
+        vec3 nightCol = mix(nightHorizon, nightMid, smoothstep(0.0, 0.28, h));
+        nightCol = mix(nightCol, nightZenith, smoothstep(0.24, 0.85, h));
+        nightCol += vec3(0.45, 0.05, 0.08) * exp(-h * 11.0) * 0.045;
 
-        vec3 col = mix(horizon, midSky, smoothstep(0.0, 0.28, h));
-        col = mix(col, zenith, smoothstep(0.24, 0.85, h));
+        // Morning sky palette (pale blue sky + warm golden mist horizon)
+        vec3 dayZenith = vec3(0.32, 0.58, 0.86);
+        vec3 dayMid = vec3(0.62, 0.80, 0.94);
+        vec3 dayHorizon = vec3(0.92, 0.89, 0.84);
+        vec3 dayCol = mix(dayHorizon, dayMid, smoothstep(0.0, 0.26, h));
+        dayCol = mix(dayCol, dayZenith, smoothstep(0.22, 0.88, h));
 
-        // Subtle crimson horizon aura from the higanbana field
-        float crimsonHaze = exp(-h * 11.0) * 0.055;
-        col += vec3(0.45, 0.05, 0.08) * crimsonHaze;
+        // Dawn transition blush around uDayFactor ≈ 0.5
+        float dawnBell = sin(uDayFactor * 3.14159265);
+        vec3 dawnBlush = vec3(0.95, 0.54, 0.42) * exp(-h * 5.0) * dawnBell * 0.55;
 
-        // Moonlight disc & atmospheric silver-violet halo
-        float moonDot = max(0.0, dot(dir, uMoonDir));
-        float moonDisc = smoothstep(0.9986, 0.9992, moonDot);
-        float moonHaloInner = pow(moonDot, 42.0) * 0.42;
-        float moonHaloOuter = pow(moonDot, 7.0) * 0.12;
-        col += vec3(0.75, 0.82, 0.98) * moonHaloInner;
-        col += vec3(0.32, 0.30, 0.48) * moonHaloOuter;
-        col += vec3(0.95, 0.96, 1.0) * moonDisc * 1.4;
+        vec3 col = mix(nightCol, dayCol, uDayFactor) + dawnBlush;
 
-        // Subtle crisp starfield above horizon
-        if (h > 0.08) {
-          vec3 starCell = floor(dir * 260.0);
-          float s = hash(starCell);
-          if (s > 0.9965) {
-            float twinkle = 0.65 + 0.35 * sin(uTime * 1.6 + s * 100.0);
-            float starMask = smoothstep(0.08, 0.35, h) * (1.0 - moonDisc);
-            col += vec3(0.75, 0.80, 0.95) * twinkle * starMask * 0.7;
+        // Moon (fades out as morning arrives)
+        float moonVis = 1.0 - smoothstep(0.1, 0.65, uDayFactor);
+        if (moonVis > 0.01) {
+          float moonDot = max(0.0, dot(dir, uMoonDir));
+          float moonDisc = smoothstep(0.9986, 0.9992, moonDot);
+          float moonHaloInner = pow(moonDot, 42.0) * 0.42;
+          float moonHaloOuter = pow(moonDot, 7.0) * 0.12;
+          col += vec3(0.75, 0.82, 0.98) * moonHaloInner * moonVis;
+          col += vec3(0.32, 0.30, 0.48) * moonHaloOuter * moonVis;
+          col += vec3(0.95, 0.96, 1.0) * moonDisc * 1.4 * moonVis;
+
+          if (h > 0.08) {
+            vec3 starCell = floor(dir * 260.0);
+            float s = hash(starCell);
+            if (s > 0.9965) {
+              float twinkle = 0.65 + 0.35 * sin(uTime * 1.6 + s * 100.0);
+              float starMask = smoothstep(0.08, 0.35, h) * (1.0 - moonDisc);
+              col += vec3(0.75, 0.80, 0.95) * twinkle * starMask * 0.7 * moonVis;
+            }
+          }
+        }
+
+        // Golden Morning Sun & Delicate Clouds
+        float sunVis = smoothstep(0.25, 0.92, uDayFactor);
+        if (sunVis > 0.01) {
+          float sunDot = max(0.0, dot(dir, uSunDir));
+          float sunDisc = smoothstep(0.9975, 0.999, sunDot);
+          float sunGlow = pow(sunDot, 16.0) * 0.55 + pow(sunDot, 4.0) * 0.18;
+          col += vec3(1.0, 0.88, 0.64) * sunGlow * sunVis;
+          col += vec3(1.0, 0.97, 0.88) * sunDisc * 1.3 * sunVis;
+
+          if (h > 0.04) {
+            vec2 cloudUv = dir.xz / (h + 0.18) * 1.4 + vec2(uTime * 0.012, uTime * 0.006);
+            float c = fbm(cloudUv);
+            float cloudAlpha = smoothstep(0.48, 0.82, c) * smoothstep(0.04, 0.25, h) * sunVis * 0.55;
+            vec3 cloudCol = mix(vec3(0.96, 0.98, 1.0), vec3(1.0, 0.92, 0.82), pow(sunDot, 3.0));
+            col = mix(col, cloudCol, cloudAlpha);
           }
         }
 
@@ -141,9 +191,6 @@ function createSkyDome(): THREE.Mesh {
   return mesh;
 }
 
-/**
- * Builds a traditional 7-part Japanese stone lantern (Tachi-gata Toro).
- */
 function createStoneLantern(
   textures: GardenTextures,
 ): { group: THREE.Group; light: THREE.PointLight; coreMat: THREE.MeshStandardMaterial } {
@@ -163,7 +210,6 @@ function createStoneLantern(
     metalness: 0.03,
   });
 
-  // 1. Hexagonal plinth (Kiso)
   const plinth = new THREE.Mesh(
     new THREE.CylinderGeometry(0.42, 0.5, 0.16, 6),
     darkStoneMat,
@@ -173,7 +219,6 @@ function createStoneLantern(
   plinth.receiveShadow = true;
   group.add(plinth);
 
-  // 2. Pedestal column (Sao)
   const column = new THREE.Mesh(
     new THREE.CylinderGeometry(0.14, 0.18, 0.72, 10),
     stoneMat,
@@ -183,7 +228,6 @@ function createStoneLantern(
   column.receiveShadow = true;
   group.add(column);
 
-  // 3. Middle lotus platform (Chudai)
   const chudai = new THREE.Mesh(
     new THREE.CylinderGeometry(0.36, 0.2, 0.16, 6),
     darkStoneMat,
@@ -193,7 +237,6 @@ function createStoneLantern(
   chudai.receiveShadow = true;
   group.add(chudai);
 
-  // 4. Glowing shoji-paper fire core (Hibukuro interior)
   const coreMat = new THREE.MeshStandardMaterial({
     color: 0xffb36b,
     emissive: 0xff7b29,
@@ -207,7 +250,6 @@ function createStoneLantern(
   core.position.y = 1.19;
   group.add(core);
 
-  // 5. Stone corner posts around fire-box (4 pillars)
   const postGeo = new THREE.BoxGeometry(0.055, 0.32, 0.055);
   for (let i = 0; i < 6; i++) {
     const angle = (i / 6) * Math.PI * 2;
@@ -218,7 +260,6 @@ function createStoneLantern(
     group.add(post);
   }
 
-  // 6. Upturned hexagonal roof (Kasa) via LatheGeometry
   const roofPoints = [
     new THREE.Vector2(0.0, 0.26),
     new THREE.Vector2(0.18, 0.2),
@@ -235,7 +276,6 @@ function createStoneLantern(
   roof.castShadow = true;
   group.add(roof);
 
-  // 7. Lotus jewel finial (Hoju)
   const hojuPoints = [
     new THREE.Vector2(0.0, 0.0),
     new THREE.Vector2(0.1, 0.02),
@@ -251,7 +291,6 @@ function createStoneLantern(
   hoju.position.y = 1.59;
   group.add(hoju);
 
-  // Contact shadow disc
   const contactShadow = new THREE.Mesh(
     new THREE.PlaneGeometry(1.4, 1.4),
     new THREE.MeshBasicMaterial({
@@ -272,25 +311,22 @@ function createStoneLantern(
   return { group, light, coreMat };
 }
 
-/**
- * Builds a traditional Japanese Torii gate (6-part composite Group).
- */
 function createToriiGate(textures: GardenTextures): THREE.Group {
   const group = new THREE.Group();
 
   const woodMat = new THREE.MeshStandardMaterial({
-    color: 0x3b080e,
-    roughness: 0.72,
+    color: 0x5c0c14,
+    roughness: 0.68,
     metalness: 0.08,
   });
   const capMat = new THREE.MeshStandardMaterial({
-    color: 0x101118,
+    color: 0x14151e,
     roughness: 0.55,
     metalness: 0.22,
   });
   const baseMat = new THREE.MeshStandardMaterial({
     map: textures.stoneMap,
-    color: 0x1e2028,
+    color: 0x22252e,
     roughness: 0.92,
   });
 
@@ -298,7 +334,6 @@ function createToriiGate(textures: GardenTextures): THREE.Group {
   const pillarHeight = 3.8;
 
   for (const side of [-1, 1]) {
-    // 1. Stone pedestal base (Kamebara)
     const base = new THREE.Mesh(
       new THREE.CylinderGeometry(0.24, 0.31, 0.45, 12),
       baseMat,
@@ -306,17 +341,16 @@ function createToriiGate(textures: GardenTextures): THREE.Group {
     base.position.set(side * (pillarSpan / 2), 0.2, 0);
     group.add(base);
 
-    // 2. Slightly inward-tilted vertical pillar (Hashira)
     const pillar = new THREE.Mesh(
       new THREE.CylinderGeometry(0.145, 0.175, pillarHeight, 16),
       woodMat,
     );
     pillar.position.set(side * (pillarSpan / 2 - 0.06), pillarHeight / 2 + 0.15, 0);
     pillar.rotation.z = side * 0.035;
+    pillar.castShadow = true;
     group.add(pillar);
   }
 
-  // 3. Lower tie beam (Nuki)
   const nuki = new THREE.Mesh(
     new THREE.BoxGeometry(pillarSpan + 1.35, 0.17, 0.13),
     woodMat,
@@ -324,7 +358,6 @@ function createToriiGate(textures: GardenTextures): THREE.Group {
   nuki.position.y = 3.15;
   group.add(nuki);
 
-  // 4. Center strut (Gakuzuka)
   const strut = new THREE.Mesh(
     new THREE.BoxGeometry(0.22, 0.62, 0.16),
     capMat,
@@ -332,7 +365,6 @@ function createToriiGate(textures: GardenTextures): THREE.Group {
   strut.position.y = 3.45;
   group.add(strut);
 
-  // 5. Curved upper lintel (Shimaki + Kasagi) with upturned ends
   const kasagiCurve = new THREE.CatmullRomCurve3([
     new THREE.Vector3(-2.35, 4.12, 0),
     new THREE.Vector3(-1.2, 3.88, 0),
@@ -342,10 +374,8 @@ function createToriiGate(textures: GardenTextures): THREE.Group {
   ]);
   const kasagiGeo = new THREE.TubeGeometry(kasagiCurve, 28, 0.14, 8, false);
   kasagiGeo.scale(1, 0.85, 1.35);
-  const kasagi = new THREE.Mesh(kasagiGeo, capMat);
-  group.add(kasagi);
+  group.add(new THREE.Mesh(kasagiGeo, capMat));
 
-  // 6. Red sub-lintel (Shimaki)
   const shimakiCurve = new THREE.CatmullRomCurve3([
     new THREE.Vector3(-2.15, 3.92, 0),
     new THREE.Vector3(-1.1, 3.74, 0),
@@ -354,24 +384,23 @@ function createToriiGate(textures: GardenTextures): THREE.Group {
     new THREE.Vector3(2.15, 3.92, 0),
   ]);
   const shimakiGeo = new THREE.TubeGeometry(shimakiCurve, 24, 0.11, 8, false);
-  const shimaki = new THREE.Mesh(shimakiGeo, woodMat);
-  group.add(shimaki);
+  group.add(new THREE.Mesh(shimakiGeo, woodMat));
 
   return group;
 }
 
-/**
- * Builds a distant Japanese Pagoda / Tea Pavilion silhouette for atmospheric depth.
- */
-function createDistantPavilion(): THREE.Group {
+function createDistantPavilion(): {
+  group: THREE.Group;
+  windowMat: THREE.MeshBasicMaterial;
+  silhouetteMat: THREE.MeshStandardMaterial;
+} {
   const group = new THREE.Group();
   const silhouetteMat = new THREE.MeshStandardMaterial({
-    color: 0x0b0c14,
+    color: 0x0e1018,
     roughness: 0.9,
     metalness: 0.05,
   });
 
-  // Base stone platform
   const platform = new THREE.Mesh(
     new THREE.BoxGeometry(4.2, 0.6, 3.6),
     silhouetteMat,
@@ -379,7 +408,6 @@ function createDistantPavilion(): THREE.Group {
   platform.position.y = 0.3;
   group.add(platform);
 
-  // Two-tier pagoda / pavilion core + sweeping roofs
   for (let tier = 0; tier < 2; tier++) {
     const scale = 1 - tier * 0.24;
     const baseY = 0.6 + tier * 2.1;
@@ -408,7 +436,6 @@ function createDistantPavilion(): THREE.Group {
     group.add(roof);
   }
 
-  // Spire finial (Sorin)
   const spire = new THREE.Mesh(
     new THREE.CylinderGeometry(0.04, 0.09, 1.3, 8),
     silhouetteMat,
@@ -416,34 +443,27 @@ function createDistantPavilion(): THREE.Group {
   spire.position.y = 5.1;
   group.add(spire);
 
-  // Faint warm shoji paper window glow
-  const windowGlow = new THREE.Mesh(
-    new THREE.PlaneGeometry(0.9, 0.75),
-    new THREE.MeshBasicMaterial({
-      color: 0xffa45b,
-      transparent: true,
-      opacity: 0.32,
-    }),
-  );
+  const windowMat = new THREE.MeshBasicMaterial({
+    color: 0xffa45b,
+    transparent: true,
+    opacity: 0.32,
+  });
+  const windowGlow = new THREE.Mesh(new THREE.PlaneGeometry(0.9, 0.75), windowMat);
   windowGlow.position.set(0, 1.32, 1.22);
   group.add(windowGlow);
 
-  return group;
+  return { group, windowMat, silhouetteMat };
 }
 
-/**
- * Builds instanced mossy garden rocks, stepping stones, and distant bamboo/pine silhouettes.
- */
 function createStonesAndPerimeter(
   sceneGroup: THREE.Group,
   textures: GardenTextures,
-): THREE.BufferGeometry[] {
+): { disposables: THREE.BufferGeometry[]; foliageMat: THREE.MeshStandardMaterial } {
   const disposables: THREE.BufferGeometry[] = [];
 
-  // Stepping stones across a shallow pond bend
   const stoneMat = new THREE.MeshStandardMaterial({
     map: textures.stoneMap,
-    color: 0x2a2e36,
+    color: 0x2c313a,
     roughness: 0.88,
     metalness: 0.05,
   });
@@ -475,7 +495,6 @@ function createStonesAndPerimeter(
   steppingMesh.computeBoundingSphere();
   sceneGroup.add(steppingMesh);
 
-  // Mossy boulders along banks
   const boulderGeo = new THREE.DodecahedronGeometry(0.55, 1);
   const posAttr = boulderGeo.attributes.position;
   for (let i = 0; i < posAttr.count; i++) {
@@ -521,16 +540,15 @@ function createStonesAndPerimeter(
   boulders.computeBoundingSphere();
   sceneGroup.add(boulders);
 
-  // Perimeter Bamboo Grove & Japanese Pine Silhouettes (merged per instance type)
-  const bambooMat = new THREE.MeshStandardMaterial({
-    color: 0x09130f,
-    roughness: 0.85,
+  const foliageMat = new THREE.MeshStandardMaterial({
+    color: 0x0b1711,
+    roughness: 0.84,
   });
   const bambooStalk = new THREE.CylinderGeometry(0.055, 0.085, 8.5, 6);
   bambooStalk.translate(0, 4.25, 0);
   const bambooCount = 95;
   disposables.push(bambooStalk);
-  const bambooInst = new THREE.InstancedMesh(bambooStalk, bambooMat, bambooCount);
+  const bambooInst = new THREE.InstancedMesh(bambooStalk, foliageMat, bambooCount);
   let seed = 901;
   const rand = () => {
     seed = (seed * 16807) % 2147483647;
@@ -553,7 +571,6 @@ function createStonesAndPerimeter(
   bambooInst.computeBoundingSphere();
   sceneGroup.add(bambooInst);
 
-  // Japanese Black Pine tree silhouettes (trunk + layered cloud pads merged)
   const pineTrunk = new THREE.CylinderGeometry(0.14, 0.26, 3.6, 7);
   pineTrunk.translate(0, 1.8, 0);
   const pad1 = new THREE.SphereGeometry(1.4, 10, 7);
@@ -574,7 +591,8 @@ function createStonesAndPerimeter(
   disposables.push(pineGeo);
 
   const pineCount = 26;
-  const pineInst = new THREE.InstancedMesh(pineGeo, bambooMat, pineCount);
+  const pineInst = new THREE.InstancedMesh(pineGeo, foliageMat, pineCount);
+  pineInst.castShadow = true;
   for (let i = 0; i < pineCount; i++) {
     const angle = (i / pineCount) * Math.PI * 2 + 0.25;
     const radius = 21 + (i % 3) * 4.2;
@@ -592,7 +610,7 @@ function createStonesAndPerimeter(
   pineInst.computeBoundingSphere();
   sceneGroup.add(pineInst);
 
-  return disposables;
+  return { disposables, foliageMat };
 }
 
 export function createGardenEnvironment(
@@ -602,12 +620,10 @@ export function createGardenEnvironment(
   const group = new THREE.Group();
   const disposables: Array<{ dispose: () => void }> = [];
 
-  // 1. Night Sky Dome
   const sky = createSkyDome();
   group.add(sky);
   disposables.push(sky.geometry, sky.material as THREE.Material);
 
-  // 2. Sculpted Garden Terrain
   const terrainGeo = new THREE.PlaneGeometry(86, 86, 128, 128);
   terrainGeo.rotateX(-Math.PI / 2);
   const tPos = terrainGeo.attributes.position;
@@ -619,9 +635,11 @@ export function createGardenEnvironment(
   terrainGeo.computeVertexNormals();
   disposables.push(terrainGeo);
 
+  const nightGroundCol = new THREE.Color(0x212924);
+  const dayGroundCol = new THREE.Color(0x475e42);
   const terrainMat = new THREE.MeshStandardMaterial({
     map: textures.groundMap,
-    color: 0x212924,
+    color: nightGroundCol.clone(),
     roughness: 0.94,
     metalness: 0.04,
   });
@@ -631,12 +649,12 @@ export function createGardenEnvironment(
   terrain.receiveShadow = true;
   group.add(terrain);
 
-  // 3. Reflective Dark Pond Water
   const waterRippleUniforms: WaterRippleUniforms = {
     uTime: { value: 0 },
     uRippleOrigin: { value: new THREE.Vector2(0, -1.6) },
     uRippleTime: { value: 100 },
     uWindTilt: { value: new THREE.Vector2(0, 0) },
+    uDayFactor: { value: 0 },
   };
 
   if (!isSoftwareGl) {
@@ -645,7 +663,7 @@ export function createGardenEnvironment(
       clipBias: 0.003,
       textureWidth: 512,
       textureHeight: 512,
-      color: 0x353b4a,
+      color: 0x3f495a,
     });
     reflector.rotation.x = -Math.PI / 2;
     reflector.position.set(0, WATER_LEVEL, -1.6);
@@ -653,13 +671,14 @@ export function createGardenEnvironment(
     disposables.push(reflectorGeo);
   }
 
-  // Dark tinted water surface with animated ripples & moonlight shimmer
   const waterOverlayGeo = new THREE.PlaneGeometry(42, 16, 48, 24);
   waterOverlayGeo.rotateX(-Math.PI / 2);
   disposables.push(waterOverlayGeo);
 
+  const nightWaterCol = new THREE.Color(0x050811);
+  const dayWaterCol = new THREE.Color(0x254452);
   const waterOverlayMat = new THREE.MeshPhysicalMaterial({
-    color: 0x050811,
+    color: nightWaterCol.clone(),
     roughness: 0.08,
     metalness: 0.25,
     normalMap: textures.waterNormalMap,
@@ -674,6 +693,7 @@ export function createGardenEnvironment(
     shader.uniforms.uRippleOrigin = waterRippleUniforms.uRippleOrigin;
     shader.uniforms.uRippleTime = waterRippleUniforms.uRippleTime;
     shader.uniforms.uWindTilt = waterRippleUniforms.uWindTilt;
+    shader.uniforms.uDayFactor = waterRippleUniforms.uDayFactor;
 
     shader.vertexShader =
       `
@@ -700,6 +720,7 @@ export function createGardenEnvironment(
       uniform float uTime;
       uniform vec2 uRippleOrigin;
       uniform float uRippleTime;
+      uniform float uDayFactor;
       varying vec3 vWaterWorldPos;
     ` +
       shader.fragmentShader.replace(
@@ -709,7 +730,8 @@ export function createGardenEnvironment(
         float dR = length(vWaterWorldPos.xz - uRippleOrigin);
         float waveFront = smoothstep(0.55, 0.0, abs(dR - uRippleTime * 2.8)) * exp(-uRippleTime * 0.85);
         float ringGlow = max(0.0, sin(dR * 8.0 - uRippleTime * 9.0)) * waveFront;
-        totalEmissiveRadiance += vec3(0.55, 0.14, 0.18) * ringGlow * 0.45;
+        vec3 rippleCol = mix(vec3(0.55, 0.14, 0.18), vec3(0.95, 0.96, 0.92), uDayFactor);
+        totalEmissiveRadiance += rippleCol * ringGlow * 0.45;
       `,
       );
   };
@@ -720,7 +742,6 @@ export function createGardenEnvironment(
   waterOverlay.receiveShadow = true;
   group.add(waterOverlay);
 
-  // 4. Traditional Stone Lantern (near left bank overlooking pond)
   const lanternPos = new THREE.Vector3(-4.2, groundHeightAt(-4.2, 1.25), 1.25);
   const { group: lanternGroup, light: lanternLight, coreMat: lanternCoreMat } =
     createStoneLantern(textures);
@@ -728,26 +749,59 @@ export function createGardenEnvironment(
   lanternGroup.rotation.y = 0.42;
   group.add(lanternGroup);
 
-  // 5. Torii Gate standing in distant pond mist
   const toriiPos = new THREE.Vector3(6.8, WATER_LEVEL - 0.18, pondCenterZ(6.8) - 1.2);
   const torii = createToriiGate(textures);
   torii.position.copy(toriiPos);
   torii.rotation.y = -0.35;
   group.add(torii);
 
-  // 6. Distant Japanese Pavilion Silhouette on far misty ridge
-  const pavilion = createDistantPavilion();
+  const {
+    group: pavilion,
+    windowMat: pavilionWinMat,
+    silhouetteMat: pavilionMat,
+  } = createDistantPavilion();
   const pavX = -15.5;
   const pavZ = -19.0;
   pavilion.position.set(pavX, groundHeightAt(pavX, pavZ) - 0.1, pavZ);
   pavilion.rotation.y = 0.58;
   group.add(pavilion);
 
-  // 7. Stones, Boulders, Bamboo & Pine Perimeter
-  const envGeos = createStonesAndPerimeter(group, textures);
+  const { disposables: envGeos, foliageMat } = createStonesAndPerimeter(
+    group,
+    textures,
+  );
   envGeos.forEach((g) => disposables.push(g));
 
+  // Subtle Golden Morning Sunbeam Mist Shafts (fade in smoothly in Morning Mode)
+  const sunbeamMat = new THREE.MeshBasicMaterial({
+    color: 0xffe4b8,
+    transparent: true,
+    opacity: 0.0,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+  });
+  const sunbeamGeo = new THREE.PlaneGeometry(5.5, 13.0);
+  disposables.push(sunbeamGeo, sunbeamMat);
+  const sunbeamGroup = new THREE.Group();
+  [
+    [-4.5, 4.5, -6.5, -0.35],
+    [1.8, 4.8, -8.5, -0.38],
+    [7.2, 4.4, -5.0, -0.32],
+  ].forEach(([bx, by, bz, rotZ]) => {
+    const beam = new THREE.Mesh(sunbeamGeo, sunbeamMat);
+    beam.position.set(bx, by, bz);
+    beam.rotation.z = rotZ;
+    beam.rotation.y = 0.35;
+    sunbeamGroup.add(beam);
+  });
+  group.add(sunbeamGroup);
+
   const skyMat = sky.material as THREE.ShaderMaterial;
+  const nightFoliageCol = new THREE.Color(0x0b1711);
+  const dayFoliageCol = new THREE.Color(0x1f3a27);
+  const nightPavCol = new THREE.Color(0x0e1018);
+  const dayPavCol = new THREE.Color(0x282b33);
 
   return {
     group,
@@ -759,22 +813,46 @@ export function createGardenEnvironment(
       waterRippleUniforms.uRippleOrigin.value.set(x, z);
       waterRippleUniforms.uRippleTime.value = 0;
     },
-    update(elapsed: number, tiltX: number, tiltY: number, pulseIntensity: number) {
+    update(
+      elapsed: number,
+      tiltX: number,
+      tiltY: number,
+      pulseIntensity: number,
+      dayFactor: number,
+    ) {
       skyMat.uniforms.uTime.value = elapsed;
+      skyMat.uniforms.uDayFactor.value = dayFactor;
       waterRippleUniforms.uTime.value = elapsed;
       waterRippleUniforms.uRippleTime.value += 0.016;
       waterRippleUniforms.uWindTilt.value.set(tiltX, tiltY);
+      waterRippleUniforms.uDayFactor.value = dayFactor;
 
-      // Gentle breathing lantern flame flicker
+      terrainMat.color.copy(nightGroundCol).lerp(dayGroundCol, dayFactor);
+      waterOverlayMat.color.copy(nightWaterCol).lerp(dayWaterCol, dayFactor);
+      waterOverlayMat.opacity = THREE.MathUtils.lerp(
+        isSoftwareGl ? 0.9 : 0.56,
+        isSoftwareGl ? 0.8 : 0.42,
+        dayFactor,
+      );
+      foliageMat.color.copy(nightFoliageCol).lerp(dayFoliageCol, dayFactor);
+      pavilionMat.color.copy(nightPavCol).lerp(dayPavCol, dayFactor);
+      pavilionWinMat.opacity = THREE.MathUtils.lerp(0.32, 0.04, dayFactor);
+
+      // Lantern dims gently in morning daylight
+      const nightStrength = 1.0 - THREE.MathUtils.smoothstep(dayFactor, 0.15, 0.85);
       const flicker =
         1.0 +
         Math.sin(elapsed * 3.1) * 0.08 +
         Math.sin(elapsed * 7.3) * 0.04 +
         pulseIntensity * 0.35;
-      lanternLight.intensity = 4.2 * flicker;
-      lanternCoreMat.emissiveIntensity = 2.1 * flicker;
+      lanternLight.intensity = 4.2 * flicker * nightStrength;
+      lanternCoreMat.emissiveIntensity = 0.15 + 2.0 * flicker * nightStrength;
 
-      // Drift water normal map subtly with wind
+      // Golden morning sunbeams filtering through trees
+      sunbeamMat.opacity =
+        THREE.MathUtils.smoothstep(dayFactor, 0.35, 1.0) *
+        (0.032 + 0.01 * Math.sin(elapsed * 0.4));
+
       textures.waterNormalMap.offset.x = elapsed * 0.012 + tiltX * 0.04;
       textures.waterNormalMap.offset.y = elapsed * 0.009 + tiltY * 0.04;
     },

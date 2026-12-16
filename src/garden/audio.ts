@@ -1,7 +1,7 @@
 /**
  * 100% procedural Web Audio API soundscape for HIGAN — The Living Garden.
- * Combines gentle night wind, soft pond water, Hirajoshi pentatonic chimes/koto,
- * warm atmospheric pad, and tactile flower-touch harmonic feedback.
+ * Adapts seamlessly between Night (nocturnal drone, Hirajoshi chimes, calm pond)
+ * and Morning (airy sunlit breeze, bright water, gentle morning pentatonic phrases).
  */
 export class GardenAudioEngine {
   private ctx: AudioContext | null = null;
@@ -9,23 +9,23 @@ export class GardenAudioEngine {
   private windFilter: BiquadFilterNode | null = null;
   private windGain: GainNode | null = null;
   private waterFilter: BiquadFilterNode | null = null;
+  private padGain: GainNode | null = null;
   private muted = false;
   private initialized = false;
   private lastTouchSoundTime = 0;
   private ambientTimerId = 0;
+  private dayFactor = 0;
 
-  // Japanese Hirajoshi pentatonic scale frequencies (D minor pentatonic flavor: D, E, F, A, Bb)
+  // Night: Japanese Hirajoshi (D, E, F, A, Bb)
   private readonly hirajoshiNotes = [
-    293.66, // D4
-    329.63, // E4
-    349.23, // F4
-    440.0, // A4
-    466.16, // Bb4
-    587.33, // D5
-    659.25, // E5
-    698.46, // F5
-    880.0, // A5
-    932.33, // Bb5
+    293.66, 329.63, 349.23, 440.0, 466.16, 587.33, 659.25, 698.46, 880.0,
+    932.33,
+  ];
+
+  // Morning: Brighter Yo / Major Pentatonic (D, E, G, A, B)
+  private readonly morningNotes = [
+    293.66, 329.63, 392.0, 440.0, 493.88, 587.33, 659.25, 783.99, 880.0,
+    987.77, 1174.66,
   ];
 
   public initAndResume(): void {
@@ -75,6 +75,15 @@ export class GardenAudioEngine {
     return this.muted;
   }
 
+  public setDayFactor(dayFactor: number): void {
+    this.dayFactor = Math.max(0, Math.min(1, dayFactor));
+    if (!this.ctx || !this.waterFilter || !this.padGain) return;
+    const now = this.ctx.currentTime;
+    // Brighter water stream in morning, deeper serene drone at night
+    this.waterFilter.frequency.setTargetAtTime(480 + this.dayFactor * 420, now, 0.4);
+    this.padGain.gain.setTargetAtTime(0.075 - this.dayFactor * 0.035, now, 0.4);
+  }
+
   private applyMuteState(): void {
     if (!this.ctx || !this.masterGain) return;
     const now = this.ctx.currentTime;
@@ -92,7 +101,6 @@ export class GardenAudioEngine {
     const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
     const data = buffer.getChannelData(0);
 
-    // Pink-ish warm filtered noise
     let b0 = 0;
     let b1 = 0;
     let b2 = 0;
@@ -110,7 +118,6 @@ export class GardenAudioEngine {
     const ctx = this.ctx!;
     const noiseBuffer = this.createNoiseBuffer(4.0);
 
-    // Gentle night breeze
     const windSrc = ctx.createBufferSource();
     windSrc.buffer = noiseBuffer;
     windSrc.loop = true;
@@ -128,7 +135,6 @@ export class GardenAudioEngine {
     this.windGain.connect(this.masterGain!);
     windSrc.start();
 
-    // Soft pond water lapping
     const waterSrc = ctx.createBufferSource();
     waterSrc.buffer = noiseBuffer;
     waterSrc.loop = true;
@@ -142,7 +148,6 @@ export class GardenAudioEngine {
     const waterGain = ctx.createGain();
     waterGain.gain.value = 0.065;
 
-    // LFO modulating water shimmer
     const waterLfo = ctx.createOscillator();
     waterLfo.frequency.value = 0.14;
     const waterLfoGain = ctx.createGain();
@@ -159,7 +164,10 @@ export class GardenAudioEngine {
 
   private setupAtmosphericPad(): void {
     const ctx = this.ctx!;
-    // Subtle deep D2 + A2 harmonic bed (shakuhachi/pad warmth)
+    this.padGain = ctx.createGain();
+    this.padGain.gain.value = 0.075;
+    this.padGain.connect(this.masterGain!);
+
     const droneFreqs = [73.42, 110.0, 146.83];
     droneFreqs.forEach((freq, i) => {
       const osc = ctx.createOscillator();
@@ -171,54 +179,65 @@ export class GardenAudioEngine {
       filter.frequency.value = 320;
 
       const gain = ctx.createGain();
-      gain.gain.value = i === 0 ? 0.045 : 0.022;
+      gain.gain.value = i === 0 ? 0.55 : 0.28;
 
       const lfo = ctx.createOscillator();
       lfo.frequency.value = 0.07 + i * 0.03;
       const lfoGain = ctx.createGain();
-      lfoGain.gain.value = 0.012;
+      lfoGain.gain.value = 0.14;
       lfo.connect(lfoGain);
       lfoGain.connect(gain.gain);
       lfo.start();
 
       osc.connect(filter);
       filter.connect(gain);
-      gain.connect(this.masterGain!);
+      gain.connect(this.padGain!);
       osc.start();
     });
+  }
+
+  private getCurrentScale(): number[] {
+    return this.dayFactor > 0.5 ? this.morningNotes : this.hirajoshiNotes;
   }
 
   private scheduleAmbientChimes(): void {
     const trigger = () => {
       if (this.ctx && !this.muted && this.ctx.state === 'running') {
-        const note =
-          this.hirajoshiNotes[
-            Math.floor(Math.random() * this.hirajoshiNotes.length)
-          ];
-        this.playBellTone(note, 0.035, (Math.random() - 0.5) * 0.6, 3.6);
+        const scale = this.getCurrentScale();
+        const note = scale[Math.floor(Math.random() * scale.length)];
+        this.playBellTone(note, 0.035, (Math.random() - 0.5) * 0.65, 3.6);
+
+        // Morning adds an occasional delicate two-note birdsong-like harmonic echo
+        if (this.dayFactor > 0.6 && Math.random() < 0.45) {
+          const second = scale[Math.min(scale.length - 1, Math.floor(Math.random() * scale.length))];
+          window.setTimeout(() => {
+            if (this.ctx && !this.muted) {
+              this.playBellTone(second * 1.5, 0.02, (Math.random() - 0.5) * 0.7, 1.4);
+            }
+          }, 220);
+        }
       }
       this.ambientTimerId = window.setTimeout(
         trigger,
-        3200 + Math.random() * 5200,
+        (this.dayFactor > 0.5 ? 2500 : 3400) + Math.random() * 4400,
       );
     };
     this.ambientTimerId = window.setTimeout(trigger, 1800);
   }
 
-  /**
-   * Modulate live wind sound intensity from physics/shake/tilt.
-   */
   public setWindIntensity(intensity: number): void {
     if (!this.ctx || !this.windFilter || !this.windGain) return;
     const now = this.ctx.currentTime;
     const clamped = Math.max(0, Math.min(2.5, intensity));
-    this.windFilter.frequency.setTargetAtTime(300 + clamped * 460, now, 0.12);
+    const dayAirOffset = this.dayFactor * 140;
+    this.windFilter.frequency.setTargetAtTime(
+      300 + dayAirOffset + clamped * 460,
+      now,
+      0.12,
+    );
     this.windGain.gain.setTargetAtTime(0.09 + clamped * 0.16, now, 0.12);
   }
 
-  /**
-   * Play delicate koto / crystal chime + soft rustle when touching or swiping flowers.
-   */
   public playFlowerTouch(
     intensity = 0.7,
     panX = 0,
@@ -229,13 +248,13 @@ export class GardenAudioEngine {
     if (nowMs - this.lastTouchSoundTime < (isSwipe ? 95 : 55)) return;
     this.lastTouchSoundTime = nowMs;
 
-    const noteIdx = Math.floor(Math.random() * this.hirajoshiNotes.length);
-    const freq = this.hirajoshiNotes[noteIdx] * (isSwipe ? 1 : 0.998 + Math.random() * 0.004);
+    const scale = this.getCurrentScale();
+    const noteIdx = Math.floor(Math.random() * scale.length);
+    const freq = scale[noteIdx] * (isSwipe ? 1 : 0.998 + Math.random() * 0.004);
     const vol = Math.min(0.14, 0.04 + intensity * 0.075);
 
     this.playBellTone(freq, vol, Math.max(-0.85, Math.min(0.85, panX)), isSwipe ? 1.8 : 2.9);
 
-    // Subtle fifth harmonic particle shimmer on stronger touches
     if (intensity > 0.55) {
       this.playBellTone(
         freq * 1.5,
@@ -246,15 +265,13 @@ export class GardenAudioEngine {
     }
   }
 
-  /**
-   * Play a gentle wind gust & sweeping chime cascade when phone shakes or gust triggers.
-   */
   public playWindGust(): void {
     if (!this.ctx || this.muted || this.ctx.state !== 'running') return;
+    const scale = this.getCurrentScale();
     [0, 2, 4, 6, 8].forEach((idx, i) => {
       window.setTimeout(() => {
         if (!this.ctx || this.muted) return;
-        const freq = this.hirajoshiNotes[idx % this.hirajoshiNotes.length];
+        const freq = scale[idx % scale.length];
         this.playBellTone(freq, 0.055, (i - 2) * 0.3, 3.2);
       }, i * 95);
     });

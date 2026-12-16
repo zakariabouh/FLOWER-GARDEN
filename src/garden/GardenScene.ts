@@ -9,24 +9,39 @@ import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
 import { GardenAudioEngine } from './audio';
 import { createGardenEnvironment, groundHeightAt } from './environment';
 import {
-  createFlowerProxyGeometry,
-  createLeavesGeometry,
-  createPetalsGeometry,
-  createStamensGeometry,
-  createStemGeometry,
-  STEM_HEIGHT,
+  createSpeciesGeometry,
+  SpeciesGeometryBundle,
 } from './flowerGeometry';
-import { createFlowerMaterials } from './flowerShader';
+import {
+  AllFlowerMaterials,
+  createAllFlowerMaterials,
+} from './flowerShader';
 import { createGardenParticles } from './particles';
 import { GardenPhysicsEngine } from './physics';
+import { SPECIES_CATALOG, SPECIES_MAP } from './species';
 import { createGardenTextures } from './textures';
 import {
   CameraPreset,
+  FlowerSpeciesId,
   GardenStatusCallbacks,
   MotionPermissionState,
+  TimeOfDayMode,
 } from './types';
 
 export type InteractionMode = 'touch' | 'orbit';
+
+interface SpeciesMeshGroup {
+  speciesId: FlowerSpeciesId;
+  stemInst: THREE.InstancedMesh;
+  leafInst: THREE.InstancedMesh;
+  petalInst: THREE.InstancedMesh;
+  stamenInst: THREE.InstancedMesh;
+  proxyInst: THREE.InstancedMesh;
+  bendAttr: THREE.InstancedBufferAttribute;
+  lagAttr: THREE.InstancedBufferAttribute;
+  seedAttr: THREE.InstancedBufferAttribute;
+  geoBundle: SpeciesGeometryBundle;
+}
 
 // Pre-allocated math helpers (zero GC in render loop)
 const _v2 = new THREE.Vector2();
@@ -34,6 +49,24 @@ const _v3a = new THREE.Vector3();
 const _v3b = new THREE.Vector3();
 const _v3c = new THREE.Vector3();
 const _groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+
+const NIGHT_BG = new THREE.Color(0x06060d);
+const DAY_BG = new THREE.Color(0xcbdce8);
+const NIGHT_FOG = new THREE.Color(0x090814);
+const DAY_FOG = new THREE.Color(0xcddae4);
+
+const NIGHT_HEMI_SKY = new THREE.Color(0x4b5c96);
+const DAY_HEMI_SKY = new THREE.Color(0xbce0ff);
+const NIGHT_HEMI_GROUND = new THREE.Color(0x1e0910);
+const DAY_HEMI_GROUND = new THREE.Color(0x455739);
+
+const NIGHT_KEY_COL = new THREE.Color(0xb7ccff);
+const DAY_KEY_COL = new THREE.Color(0xffe1b0);
+const NIGHT_RIM_COL = new THREE.Color(0xa31b2c);
+const DAY_RIM_COL = new THREE.Color(0xffca8a);
+
+const MOON_POS = new THREE.Vector3(-10, 14, -18);
+const SUN_POS = new THREE.Vector3(16, 10, -22);
 
 function detectSoftwareWebGL(): boolean {
   const gl = document.createElement('canvas').getContext('webgl2');
@@ -57,27 +90,33 @@ export class GardenScene {
   private readonly bloomPass: UnrealBloomPass | null = null;
   private readonly bokehPass: BokehPass | null = null;
 
+  private readonly hemiLight: THREE.HemisphereLight;
+  private readonly keyLight: THREE.DirectionalLight;
+  private readonly rimLight: THREE.DirectionalLight;
+  private readonly fogExp: THREE.FogExp2;
+
   private readonly physics: GardenPhysicsEngine;
   private readonly audio: GardenAudioEngine;
   private readonly callbacks: GardenStatusCallbacks;
 
   private readonly envHandles: ReturnType<typeof createGardenEnvironment>;
   private readonly particleHandles: ReturnType<typeof createGardenParticles>;
-  private readonly flowerMaterials: ReturnType<typeof createFlowerMaterials>;
+  private readonly flowerMaterials: AllFlowerMaterials;
 
-  private readonly stemInst: THREE.InstancedMesh;
-  private readonly leafInst: THREE.InstancedMesh;
-  private readonly petalInst: THREE.InstancedMesh;
-  private readonly stamenInst: THREE.InstancedMesh;
-  private readonly proxyInst: THREE.InstancedMesh;
+  private readonly speciesMeshes: Record<FlowerSpeciesId, SpeciesMeshGroup>;
+  private readonly proxyToSpecies = new Map<THREE.Object3D, FlowerSpeciesId>();
+  private activeProxyList: THREE.Object3D[] = [];
 
-  private readonly bendAttr: THREE.InstancedBufferAttribute;
   private readonly raycaster = new THREE.Raycaster();
   private readonly clock = new THREE.Clock();
 
   private interactionMode: InteractionMode = 'touch';
   private frameId = 0;
   private disposed = false;
+
+  // Time-of-day atmospheric transition state (0 = Night, 1 = Morning)
+  private targetDayFactor = 0;
+  private currentDayFactor = 0;
 
   // Camera smooth transition / macro focus state
   private cameraTweenActive = false;
@@ -87,9 +126,17 @@ export class GardenScene {
   private dofTargetFocus = 8.0;
   private dofTargetMaxBlur = 0.0;
 
-  // Pointer & drag wave tracking
+  // Pointer, hold attraction & drag wave tracking
   private isPointerDown = false;
   private pointerDownPos = new THREE.Vector2();
+  private pointerCurrentPos = new THREE.Vector2();
+  private pointerDownTime = 0;
+  private pointerHasDragged = false;
+  private heldFlowerId: number | null = null;
+  private heldWorldPoint = new THREE.Vector3();
+  private hasHeldWorldPoint = false;
+  private lastHoldParticleTime = 0;
+
   private lastDragWorld = new THREE.Vector3();
   private hasLastDragWorld = false;
   private lastHoverRaycastTime = 0;
@@ -113,6 +160,13 @@ export class GardenScene {
     container: HTMLElement,
     audio: GardenAudioEngine,
     callbacks: GardenStatusCallbacks = {},
+    initialSpecies: FlowerSpeciesId[] = [
+      'higanbana',
+      'sakura',
+      'wisteria',
+      'iris',
+      'lotus',
+    ],
   ) {
     this.container = container;
     this.audio = audio;
@@ -122,7 +176,8 @@ export class GardenScene {
     const width = Math.max(1, container.clientWidth);
     const height = Math.max(1, container.clientHeight);
     const isMobile = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
-    const flowerCount = this.isSoftwareGl ? 420 : isMobile ? 620 : 920;
+    const maxLand = this.isSoftwareGl ? 360 : isMobile ? 540 : 820;
+    const maxWater = this.isSoftwareGl ? 36 : isMobile ? 52 : 76;
 
     // 1. Renderer
     this.renderer = new THREE.WebGLRenderer({
@@ -140,10 +195,11 @@ export class GardenScene {
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     container.appendChild(this.renderer.domElement);
 
-    // 2. Scene, Fog & Studio Environment Reflection (PMREM)
+    // 2. Scene, Fog & Studio Environment Reflection
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x06060d);
-    this.scene.fog = new THREE.FogExp2(0x090814, 0.036);
+    this.scene.background = NIGHT_BG.clone();
+    this.fogExp = new THREE.FogExp2(NIGHT_FOG.getHex(), 0.035);
+    this.scene.fog = this.fogExp;
 
     const pmrem = new THREE.PMREMGenerator(this.renderer);
     const envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
@@ -168,8 +224,6 @@ export class GardenScene {
     this.controls.rotateSpeed = 0.65;
     this.controls.zoomSpeed = 0.85;
 
-    // Default 'touch' mode lets single-finger/left-drag sweep waves across lilies,
-    // while right-drag/two-finger/pinch-dolly explore the camera seamlessly.
     this.applyControlMouseButtons();
 
     this.controls.addEventListener('start', () => {
@@ -181,30 +235,34 @@ export class GardenScene {
       }
     });
 
-    // 4. Nocturnal Moonlight + Rim + Hemisphere Lighting Rig
-    const hemi = new THREE.HemisphereLight(0x4b5c96, 0x1e0910, 1.05);
-    this.scene.add(hemi);
+    // 4. Lighting Rig (transitions dynamically between Moonlight and Morning Sun)
+    this.hemiLight = new THREE.HemisphereLight(
+      NIGHT_HEMI_SKY.getHex(),
+      NIGHT_HEMI_GROUND.getHex(),
+      1.05,
+    );
+    this.scene.add(this.hemiLight);
 
-    const moonLight = new THREE.DirectionalLight(0xb7ccff, 1.85);
-    moonLight.position.set(-10, 14, -18);
+    this.keyLight = new THREE.DirectionalLight(NIGHT_KEY_COL.getHex(), 1.85);
+    this.keyLight.position.copy(MOON_POS);
     if (!this.isSoftwareGl) {
-      moonLight.castShadow = true;
-      moonLight.shadow.mapSize.set(1024, 1024);
-      const d = 15;
-      moonLight.shadow.camera.left = -d;
-      moonLight.shadow.camera.right = d;
-      moonLight.shadow.camera.top = d;
-      moonLight.shadow.camera.bottom = -d;
-      moonLight.shadow.camera.near = 2;
-      moonLight.shadow.camera.far = 48;
-      moonLight.shadow.bias = -0.0005;
-      moonLight.shadow.normalBias = 0.02;
+      this.keyLight.castShadow = true;
+      this.keyLight.shadow.mapSize.set(1024, 1024);
+      const d = 16;
+      this.keyLight.shadow.camera.left = -d;
+      this.keyLight.shadow.camera.right = d;
+      this.keyLight.shadow.camera.top = d;
+      this.keyLight.shadow.camera.bottom = -d;
+      this.keyLight.shadow.camera.near = 2;
+      this.keyLight.shadow.camera.far = 52;
+      this.keyLight.shadow.bias = -0.0005;
+      this.keyLight.shadow.normalBias = 0.02;
     }
-    this.scene.add(moonLight);
+    this.scene.add(this.keyLight);
 
-    const crimsonRim = new THREE.DirectionalLight(0xa31b2c, 0.75);
-    crimsonRim.position.set(12, 5, 14);
-    this.scene.add(crimsonRim);
+    this.rimLight = new THREE.DirectionalLight(NIGHT_RIM_COL.getHex(), 0.75);
+    this.rimLight.position.set(12, 5, 14);
+    this.scene.add(this.rimLight);
 
     // 5. Procedural Textures & Environment
     const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
@@ -214,111 +272,111 @@ export class GardenScene {
     this.envHandles = createGardenEnvironment(textures, this.isSoftwareGl);
     this.scene.add(this.envHandles.group);
 
-    // 6. Physics & Instanced 3D Spider Lilies
-    this.physics = new GardenPhysicsEngine(flowerCount);
-    this.flowerMaterials = createFlowerMaterials(textures);
+    // 6. Physics & Multi-Species Instanced Botanical Pools
+    this.physics = new GardenPhysicsEngine(maxLand, maxWater);
+    this.flowerMaterials = createAllFlowerMaterials(textures);
 
-    const stemGeo = createStemGeometry();
-    const leafGeo = createLeavesGeometry();
-    const petalGeo = createPetalsGeometry();
-    const stamenGeo = createStamensGeometry();
-    const proxyGeo = createFlowerProxyGeometry();
+    const speciesGroups: Partial<Record<FlowerSpeciesId, SpeciesMeshGroup>> = {};
 
-    this.disposables.push(stemGeo, leafGeo, petalGeo, stamenGeo, proxyGeo);
+    SPECIES_CATALOG.forEach((sp) => {
+      const pool = this.physics.pools[sp.id];
+      const geoBundle = createSpeciesGeometry(sp.id);
+      const mats = this.flowerMaterials.bySpecies[sp.id];
 
-    const actualCount = this.physics.flowers.length;
-    this.bendAttr = new THREE.InstancedBufferAttribute(
-      this.physics.bendData,
-      4,
-    );
-    this.bendAttr.setUsage(THREE.DynamicDrawUsage);
-    const seedAttr = new THREE.InstancedBufferAttribute(
-      this.physics.seedData,
-      4,
-    );
+      const bendAttr = new THREE.InstancedBufferAttribute(pool.bendData, 4);
+      bendAttr.setUsage(THREE.DynamicDrawUsage);
+      const lagAttr = new THREE.InstancedBufferAttribute(pool.lagData, 4);
+      lagAttr.setUsage(THREE.DynamicDrawUsage);
+      const seedAttr = new THREE.InstancedBufferAttribute(pool.seedData, 4);
 
-    const attachAttributes = (geo: THREE.BufferGeometry) => {
-      geo.setAttribute('aBend', this.bendAttr);
-      geo.setAttribute('aSeed', seedAttr);
-    };
-    attachAttributes(stemGeo);
-    attachAttributes(leafGeo);
-    attachAttributes(petalGeo);
-    attachAttributes(stamenGeo);
+      const attachAttrs = (g: THREE.BufferGeometry) => {
+        g.setAttribute('aBend', bendAttr);
+        g.setAttribute('aLag', lagAttr);
+        g.setAttribute('aSeed', seedAttr);
+      };
+      attachAttrs(geoBundle.stemGeo);
+      attachAttrs(geoBundle.leafGeo);
+      attachAttrs(geoBundle.petalGeo);
+      attachAttrs(geoBundle.stamenGeo);
 
-    this.stemInst = new THREE.InstancedMesh(
-      stemGeo,
-      this.flowerMaterials.stemMat,
-      actualCount,
-    );
-    this.leafInst = new THREE.InstancedMesh(
-      leafGeo,
-      this.flowerMaterials.leafMat,
-      actualCount,
-    );
-    this.petalInst = new THREE.InstancedMesh(
-      petalGeo,
-      this.flowerMaterials.petalMat,
-      actualCount,
-    );
-    this.stamenInst = new THREE.InstancedMesh(
-      stamenGeo,
-      this.flowerMaterials.stamenMat,
-      actualCount,
-    );
+      const stemInst = new THREE.InstancedMesh(
+        geoBundle.stemGeo,
+        mats.stemMat,
+        pool.capacity,
+      );
+      const leafInst = new THREE.InstancedMesh(
+        geoBundle.leafGeo,
+        mats.leafMat,
+        pool.capacity,
+      );
+      const petalInst = new THREE.InstancedMesh(
+        geoBundle.petalGeo,
+        mats.petalMat,
+        pool.capacity,
+      );
+      const stamenInst = new THREE.InstancedMesh(
+        geoBundle.stamenGeo,
+        mats.stamenMat,
+        pool.capacity,
+      );
 
-    const proxyMat = new THREE.MeshBasicMaterial({ visible: false });
-    this.disposables.push(proxyMat);
-    this.proxyInst = new THREE.InstancedMesh(proxyGeo, proxyMat, actualCount);
-    this.proxyInst.layers.set(1);
+      const proxyMat = new THREE.MeshBasicMaterial({ visible: false });
+      this.disposables.push(proxyMat);
+      const proxyInst = new THREE.InstancedMesh(
+        geoBundle.proxyGeo,
+        proxyMat,
+        pool.capacity,
+      );
+      proxyInst.layers.set(1);
+      this.proxyToSpecies.set(proxyInst, sp.id);
 
-    const dummy = new THREE.Object3D();
-    for (let i = 0; i < actualCount; i++) {
-      const f = this.physics.flowers[i];
-      dummy.position.set(f.x, f.y - 0.02, f.z);
-      dummy.rotation.set(0, f.rotationY, 0);
-      dummy.scale.setScalar(f.scale);
-      dummy.updateMatrix();
+      [stemInst, leafInst, petalInst, stamenInst, proxyInst].forEach((inst) => {
+        inst.frustumCulled = false;
+        inst.count = 0;
+        if (inst !== proxyInst && !this.isSoftwareGl) {
+          inst.castShadow = true;
+          inst.receiveShadow = true;
+        }
+        this.scene.add(inst);
+      });
 
-      this.stemInst.setMatrixAt(i, dummy.matrix);
-      this.leafInst.setMatrixAt(i, dummy.matrix);
-      this.petalInst.setMatrixAt(i, dummy.matrix);
-      this.stamenInst.setMatrixAt(i, dummy.matrix);
-      this.proxyInst.setMatrixAt(i, dummy.matrix);
-    }
-
-    [
-      this.stemInst,
-      this.leafInst,
-      this.petalInst,
-      this.stamenInst,
-      this.proxyInst,
-    ].forEach((inst) => {
-      inst.instanceMatrix.needsUpdate = true;
-      inst.computeBoundingSphere();
-      inst.frustumCulled = false;
-      if (inst !== this.proxyInst && !this.isSoftwareGl) {
-        inst.castShadow = true;
-        inst.receiveShadow = true;
-      }
-      this.scene.add(inst);
+      speciesGroups[sp.id] = {
+        speciesId: sp.id,
+        stemInst,
+        leafInst,
+        petalInst,
+        stamenInst,
+        proxyInst,
+        bendAttr,
+        lagAttr,
+        seedAttr,
+        geoBundle,
+      };
     });
 
-    // 7. Particles (Fireflies, Blossom Embers, Japanese Light Glyphs)
+    this.speciesMeshes = speciesGroups as Record<
+      FlowerSpeciesId,
+      SpeciesMeshGroup
+    >;
+
+    // Apply initial selected species mix
+    this.setActiveSpecies(initialSpecies);
+
+    // 7. Particles (Fireflies / Sunlit Pollen / Embers / Glyphs)
     this.particleHandles = createGardenParticles(
       textures,
       this.isSoftwareGl ? 150 : 280,
     );
     this.scene.add(this.particleHandles.group);
 
-    // 8. Post-Processing (Bloom + Macro Bokeh Depth-of-Field on GPU)
+    // 8. Post-Processing
     if (!this.isSoftwareGl) {
       this.composer = new EffectComposer(this.renderer);
       this.composer.addPass(new RenderPass(this.scene, this.camera));
 
       this.bloomPass = new UnrealBloomPass(
         new THREE.Vector2(width, height),
-        0.38,
+        0.36,
         0.55,
         0.72,
       );
@@ -342,9 +400,76 @@ export class GardenScene {
     this.startLoop();
   }
 
+  public setActiveSpecies(selectedIds: FlowerSpeciesId[]): void {
+    this.focusedFlowerId = null;
+    this.callbacks.onFlowerFocusChange?.(false);
+
+    this.physics.setActiveSpecies(selectedIds);
+    const dummy = new THREE.Object3D();
+    this.activeProxyList = [];
+
+    // Zero all active counts first
+    SPECIES_CATALOG.forEach((sp) => {
+      const grp = this.speciesMeshes[sp.id];
+      const count = this.physics.pools[sp.id].activeCount;
+      grp.stemInst.count = count;
+      grp.leafInst.count = count;
+      grp.petalInst.count = count;
+      grp.stamenInst.count = count;
+      grp.proxyInst.count = count;
+      grp.stemInst.visible = count > 0;
+      grp.leafInst.visible = count > 0;
+      grp.petalInst.visible = count > 0;
+      grp.stamenInst.visible = count > 0;
+      grp.proxyInst.visible = count > 0;
+
+      if (count > 0) {
+        this.activeProxyList.push(grp.proxyInst);
+      }
+    });
+
+    // Populate instance matrices for each active flower
+    for (let i = 0; i < this.physics.flowers.length; i++) {
+      const f = this.physics.flowers[i];
+      const grp = this.speciesMeshes[f.speciesId];
+      dummy.position.set(
+        f.x,
+        f.speciesId === 'lotus' ? f.y : f.y - 0.02,
+        f.z,
+      );
+      dummy.rotation.set(0, f.rotationY, 0);
+      dummy.scale.setScalar(f.scale);
+      dummy.updateMatrix();
+
+      grp.stemInst.setMatrixAt(f.localSlot, dummy.matrix);
+      grp.leafInst.setMatrixAt(f.localSlot, dummy.matrix);
+      grp.petalInst.setMatrixAt(f.localSlot, dummy.matrix);
+      grp.stamenInst.setMatrixAt(f.localSlot, dummy.matrix);
+      grp.proxyInst.setMatrixAt(f.localSlot, dummy.matrix);
+    }
+
+    SPECIES_CATALOG.forEach((sp) => {
+      const grp = this.speciesMeshes[sp.id];
+      if (grp.stemInst.count > 0) {
+        grp.stemInst.instanceMatrix.needsUpdate = true;
+        grp.leafInst.instanceMatrix.needsUpdate = true;
+        grp.petalInst.instanceMatrix.needsUpdate = true;
+        grp.stamenInst.instanceMatrix.needsUpdate = true;
+        grp.proxyInst.instanceMatrix.needsUpdate = true;
+        grp.seedAttr.needsUpdate = true;
+        grp.bendAttr.needsUpdate = true;
+        grp.lagAttr.needsUpdate = true;
+        grp.proxyInst.computeBoundingSphere();
+      }
+    });
+  }
+
+  public setTimeOfDay(mode: TimeOfDayMode): void {
+    this.targetDayFactor = mode === 'morning' ? 1.0 : 0.0;
+  }
+
   private applyControlMouseButtons(): void {
     if (this.interactionMode === 'touch') {
-      // Left drag reserved for flower swipe waves; right/middle drag rotates/pans; wheel/pinch zooms
       this.controls.mouseButtons = {
         LEFT: null as unknown as THREE.MOUSE,
         MIDDLE: THREE.MOUSE.PAN,
@@ -385,23 +510,24 @@ export class GardenScene {
         break;
       case 'pond':
         this.desiredCamPos.set(-4.6, 1.35, 3.2);
-        this.desiredTarget.set(4.5, 1.2, -2.5);
+        this.desiredTarget.set(4.5, 0.9, -2.1);
         this.dofTargetMaxBlur = 0.0025;
         this.dofTargetFocus = 7.5;
         break;
       case 'lantern':
         this.desiredCamPos.set(-1.3, 1.55, 3.6);
-        this.desiredTarget.copy(this.envHandles.lanternPosition).add(new THREE.Vector3(0, 1.05, 0));
+        this.desiredTarget
+          .copy(this.envHandles.lanternPosition)
+          .add(new THREE.Vector3(0, 1.05, 0));
         this.dofTargetMaxBlur = 0.003;
         this.dofTargetFocus = 3.8;
         break;
       case 'macro': {
-        // Focus on a lush foreground flower
         let bestId = 0;
         let bestScore = Infinity;
         for (let i = 0; i < this.physics.flowers.length; i++) {
           const f = this.physics.flowers[i];
-          const d = Math.hypot(f.x - 0.5, f.z - 3.0);
+          const d = Math.hypot(f.x - 0.5, f.z - 2.8);
           if (d < bestScore) {
             bestScore = d;
             bestId = i;
@@ -417,13 +543,13 @@ export class GardenScene {
     const flower = this.physics.flowers[flowerId];
     if (!flower) return;
 
+    const sp = SPECIES_MAP[flower.speciesId];
     this.focusedFlowerId = flowerId;
-    this.callbacks.onFlowerFocusChange?.(true);
+    this.callbacks.onFlowerFocusChange?.(true, sp.name);
 
-    const headY = flower.y + STEM_HEIGHT * flower.scale * 0.96;
+    const headY = flower.y + sp.headPivotY * flower.scale * 0.95;
     _v3a.set(flower.x, headY, flower.z);
 
-    // Approach from current camera azimuth so the glide feels effortless
     _v3b.copy(this.camera.position).sub(_v3a);
     _v3b.y = 0;
     if (_v3b.lengthSq() < 0.01) {
@@ -431,15 +557,16 @@ export class GardenScene {
     }
     _v3b.normalize();
 
+    const camDist = flower.speciesId === 'lotus' ? 1.15 : 1.45;
     this.desiredTarget.copy(_v3a);
     this.desiredCamPos.set(
-      flower.x + _v3b.x * 1.45,
-      headY + 0.36,
-      flower.z + _v3b.z * 1.45,
+      flower.x + _v3b.x * camDist,
+      headY + (flower.speciesId === 'lotus' ? 0.52 : 0.36),
+      flower.z + _v3b.z * camDist,
     );
     this.cameraTweenActive = true;
-    this.dofTargetFocus = 1.5;
-    this.dofTargetMaxBlur = 0.0055;
+    this.dofTargetFocus = camDist + 0.1;
+    this.dofTargetMaxBlur = 0.0052;
   }
 
   public clearFlowerFocus(): void {
@@ -461,9 +588,10 @@ export class GardenScene {
           Math.floor(Math.random() * this.physics.flowers.length)
         ];
       if (f) {
+        const sp = SPECIES_MAP[f.speciesId];
         this.particleHandles.emitFlowerBurst(
           f.x,
-          f.y + STEM_HEIGHT * f.scale,
+          f.y + sp.headPivotY * f.scale,
           f.z,
           14,
           1.35,
@@ -496,7 +624,6 @@ export class GardenScene {
       this.motionState = 'granted';
       this.callbacks.onMotionStateChange?.('granted');
     } else {
-      // Desktop browsers have DeviceOrientationEvent in window without real accelerometers
       this.motionState = 'unsupported';
       this.callbacks.onMotionStateChange?.('unsupported');
     }
@@ -543,7 +670,6 @@ export class GardenScene {
 
   private readonly onDeviceOrientation = (e: DeviceOrientationEvent): void => {
     if (e.gamma == null || e.beta == null) return;
-    // Clamp tilt to gentle +/- 35 degrees
     this.tiltX = THREE.MathUtils.clamp(e.gamma / 35, -1, 1);
     this.tiltY = THREE.MathUtils.clamp((e.beta - 40) / 35, -1, 1);
   };
@@ -578,6 +704,17 @@ export class GardenScene {
     _v2.y = -((clientY - rect.top) / rect.height) * 2 + 1;
   }
 
+  private findGlobalFlowerId(
+    speciesId: FlowerSpeciesId,
+    localSlot: number,
+  ): number | null {
+    for (let i = 0; i < this.physics.flowers.length; i++) {
+      const f = this.physics.flowers[i];
+      if (f.speciesId === speciesId && f.localSlot === localSlot) return i;
+    }
+    return null;
+  }
+
   private raycastFlowerOrGround(
     clientX: number,
     clientY: number,
@@ -588,16 +725,26 @@ export class GardenScene {
     this.updateNdcFromClient(clientX, clientY);
     this.raycaster.setFromCamera(_v2, this.camera);
 
-    const hits = this.raycaster.intersectObject(this.proxyInst, false);
+    const hits = this.raycaster.intersectObjects(this.activeProxyList, false);
     if (hits.length > 0 && hits[0].instanceId !== undefined) {
-      const f = this.physics.flowers[hits[0].instanceId];
-      return {
-        flowerId: hits[0].instanceId,
-        worldPoint: new THREE.Vector3(f.x, f.y + STEM_HEIGHT * f.scale, f.z),
-      };
+      const spId = this.proxyToSpecies.get(hits[0].object);
+      if (spId) {
+        const globalId = this.findGlobalFlowerId(spId, hits[0].instanceId);
+        if (globalId !== null) {
+          const f = this.physics.flowers[globalId];
+          const sp = SPECIES_MAP[f.speciesId];
+          return {
+            flowerId: globalId,
+            worldPoint: new THREE.Vector3(
+              f.x,
+              f.y + sp.headPivotY * f.scale,
+              f.z,
+            ),
+          };
+        }
+      }
     }
 
-    // Fallback: intersect garden ground plane at y ≈ 0.35
     _groundPlane.constant = -0.35;
     const hitPoint = new THREE.Vector3();
     if (this.raycaster.ray.intersectPlane(_groundPlane, hitPoint)) {
@@ -612,18 +759,30 @@ export class GardenScene {
 
     if (e.button !== 0 && e.pointerType === 'mouse') return;
     this.isPointerDown = true;
+    this.pointerHasDragged = false;
+    this.pointerDownTime = performance.now();
     this.pointerDownPos.set(e.clientX, e.clientY);
+    this.pointerCurrentPos.set(e.clientX, e.clientY);
     this.hasLastDragWorld = false;
 
-    const { worldPoint } = this.raycastFlowerOrGround(e.clientX, e.clientY);
+    const { flowerId, worldPoint } = this.raycastFlowerOrGround(
+      e.clientX,
+      e.clientY,
+    );
+    this.heldFlowerId = flowerId;
     if (worldPoint) {
       this.lastDragWorld.copy(worldPoint);
       this.hasLastDragWorld = true;
+      this.heldWorldPoint.copy(worldPoint);
+      this.hasHeldWorldPoint = true;
+    } else {
+      this.hasHeldWorldPoint = false;
     }
   };
 
   private readonly onPointerMove = (e: PointerEvent): void => {
-    // Subtle desktop parallax from pointer position
+    this.pointerCurrentPos.set(e.clientX, e.clientY);
+
     if (e.pointerType === 'mouse' && this.motionState === 'unsupported') {
       const rect = this.renderer.domElement.getBoundingClientRect();
       const nx = ((e.clientX - rect.left) / rect.width) * 2 - 1;
@@ -632,9 +791,20 @@ export class GardenScene {
       this.tiltY = ny * 0.16;
     }
 
+    if (this.isPointerDown) {
+      const travel = Math.hypot(
+        e.clientX - this.pointerDownPos.x,
+        e.clientY - this.pointerDownPos.y,
+      );
+      if (travel > 9) {
+        this.pointerHasDragged = true;
+      }
+    }
+
     const canSwipe =
       this.isPointerDown &&
-      (this.interactionMode === 'touch' || e.shiftKey);
+      (this.interactionMode === 'touch' || e.shiftKey) &&
+      this.pointerHasDragged;
 
     if (canSwipe) {
       const { flowerId, worldPoint } = this.raycastFlowerOrGround(
@@ -642,6 +812,8 @@ export class GardenScene {
         e.clientY,
       );
       if (worldPoint) {
+        this.heldWorldPoint.copy(worldPoint);
+        this.hasHeldWorldPoint = true;
         if (this.hasLastDragWorld) {
           const dx = worldPoint.x - this.lastDragWorld.x;
           const dz = worldPoint.z - this.lastDragWorld.z;
@@ -654,7 +826,7 @@ export class GardenScene {
               dz / dist,
               dist * 5.2,
             );
-            const pan = ((e.clientX / window.innerWidth) - 0.5) * 1.6;
+            const pan = (e.clientX / window.innerWidth - 0.5) * 1.6;
             this.audio.playFlowerTouch(Math.min(1, dist * 1.8), pan, true);
 
             if (Math.random() < 0.45) {
@@ -675,9 +847,10 @@ export class GardenScene {
         if (flowerId !== null && flowerId !== this.lastHoveredFlowerId) {
           this.lastHoveredFlowerId = flowerId;
           const f = this.physics.flowers[flowerId];
+          const sp = SPECIES_MAP[f.speciesId];
           this.particleHandles.emitFlowerBurst(
             f.x,
-            f.y + STEM_HEIGHT * f.scale,
+            f.y + sp.headPivotY * f.scale,
             f.z,
             9,
             1.0,
@@ -688,7 +861,7 @@ export class GardenScene {
       return;
     }
 
-    // Gentle hover rustle (throttled for 60fps efficiency)
+    // Gentle hover rustle
     const now = performance.now();
     if (now - this.lastHoverRaycastTime < 55) return;
     this.lastHoverRaycastTime = now;
@@ -699,10 +872,11 @@ export class GardenScene {
       if (flowerId !== this.lastHoveredFlowerId) {
         this.lastHoveredFlowerId = flowerId;
         const f = this.physics.flowers[flowerId];
+        const sp = SPECIES_MAP[f.speciesId];
         this.physics.applyTouchImpulse(f.x, f.z, 0.35, false, flowerId);
         this.particleHandles.emitFlowerBurst(
           f.x,
-          f.y + STEM_HEIGHT * f.scale,
+          f.y + sp.headPivotY * f.scale,
           f.z,
           4,
           0.55,
@@ -721,33 +895,33 @@ export class GardenScene {
     this.isPointerDown = false;
     this.hasLastDragWorld = false;
 
+    const holdDuration = (performance.now() - this.pointerDownTime) / 1000;
     const moveDist = Math.hypot(
       e.clientX - this.pointerDownPos.x,
       e.clientY - this.pointerDownPos.y,
     );
 
-    // Tap / Click interaction (< 9px pointer travel)
-    if (moveDist < 9) {
+    // Quick tap / click (< 9px travel and < 0.35s) -> bend away + ripple + focus close-up
+    if (moveDist < 9 && holdDuration < 0.38) {
       const { flowerId, worldPoint } = this.raycastFlowerOrGround(
         e.clientX,
         e.clientY,
       );
-      const pan = ((e.clientX / window.innerWidth) - 0.5) * 1.6;
+      const pan = (e.clientX / window.innerWidth - 0.5) * 1.6;
 
       if (flowerId !== null) {
         const f = this.physics.flowers[flowerId];
+        const sp = SPECIES_MAP[f.speciesId];
         this.physics.applyTouchImpulse(f.x, f.z, 1.15, true, flowerId);
         this.particleHandles.emitFlowerBurst(
           f.x,
-          f.y + STEM_HEIGHT * f.scale,
+          f.y + sp.headPivotY * f.scale,
           f.z,
           22,
           1.2,
           true,
         );
         this.audio.playFlowerTouch(0.95, pan, false);
-
-        // Cinematic close-up on clicked flower
         this.focusOnFlower(flowerId);
       } else if (worldPoint) {
         this.physics.applyTouchImpulse(worldPoint.x, worldPoint.z, 0.9, true);
@@ -767,6 +941,9 @@ export class GardenScene {
         }
       }
     }
+
+    this.heldFlowerId = null;
+    this.hasHeldWorldPoint = false;
   };
 
   private readonly onKeyDown = (e: KeyboardEvent): void => {
@@ -794,12 +971,8 @@ export class GardenScene {
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(width, height);
 
-    if (this.composer) {
-      this.composer.setSize(width, height);
-    }
-    if (this.bloomPass) {
-      this.bloomPass.resolution.set(width, height);
-    }
+    if (this.composer) this.composer.setSize(width, height);
+    if (this.bloomPass) this.bloomPass.resolution.set(width, height);
     if (this.bokehPass) {
       const uniforms = this.bokehPass.uniforms as Record<
         string,
@@ -847,6 +1020,35 @@ export class GardenScene {
     this.controls.target.add(_v3c);
   }
 
+  private applyAtmosphereTransition(day: number): void {
+    (this.scene.background as THREE.Color)
+      .copy(NIGHT_BG)
+      .lerp(DAY_BG, day);
+    this.fogExp.color.copy(NIGHT_FOG).lerp(DAY_FOG, day);
+    this.fogExp.density = THREE.MathUtils.lerp(0.035, 0.022, day);
+    this.scene.environmentIntensity = THREE.MathUtils.lerp(0.45, 0.95, day);
+
+    this.hemiLight.color.copy(NIGHT_HEMI_SKY).lerp(DAY_HEMI_SKY, day);
+    this.hemiLight.groundColor
+      .copy(NIGHT_HEMI_GROUND)
+      .lerp(DAY_HEMI_GROUND, day);
+    this.hemiLight.intensity = THREE.MathUtils.lerp(1.05, 1.75, day);
+
+    this.keyLight.color.copy(NIGHT_KEY_COL).lerp(DAY_KEY_COL, day);
+    this.keyLight.intensity = THREE.MathUtils.lerp(1.85, 3.15, day);
+    this.keyLight.position.copy(MOON_POS).lerp(SUN_POS, day);
+
+    this.rimLight.color.copy(NIGHT_RIM_COL).lerp(DAY_RIM_COL, day);
+    this.rimLight.intensity = THREE.MathUtils.lerp(0.75, 0.95, day);
+
+    if (this.bloomPass) {
+      this.bloomPass.strength = THREE.MathUtils.lerp(0.36, 0.16, day);
+      this.bloomPass.threshold = THREE.MathUtils.lerp(0.72, 0.85, day);
+    }
+
+    this.renderer.toneMappingExposure = THREE.MathUtils.lerp(1.15, 1.05, day);
+  }
+
   private afterDraw(cb: () => void): void {
     const gl = this.renderer.getContext() as WebGL2RenderingContext;
     const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
@@ -871,46 +1073,124 @@ export class GardenScene {
       const dt = Math.min(this.clock.getDelta(), 0.05);
       const elapsed = this.clock.getElapsedTime();
 
+      // Smooth Morning <-> Night time-of-day transition
+      this.currentDayFactor = THREE.MathUtils.damp(
+        this.currentDayFactor,
+        this.targetDayFactor,
+        1.45,
+        dt,
+      );
+      this.applyAtmosphereTransition(this.currentDayFactor);
+      this.audio.setDayFactor(this.currentDayFactor);
+
       // Smooth tilt wind & parallax
-      this.smoothTiltX = THREE.MathUtils.damp(this.smoothTiltX, this.tiltX, 4.5, dt);
-      this.smoothTiltY = THREE.MathUtils.damp(this.smoothTiltY, this.tiltY, 4.5, dt);
+      this.smoothTiltX = THREE.MathUtils.damp(
+        this.smoothTiltX,
+        this.tiltX,
+        4.5,
+        dt,
+      );
+      this.smoothTiltY = THREE.MathUtils.damp(
+        this.smoothTiltY,
+        this.tiltY,
+        4.5,
+        dt,
+      );
       this.physics.windTiltX = this.smoothTiltX;
       this.physics.windTiltY = this.smoothTiltY;
 
-      // Step spring physics & upload bend buffer
-      const { gustEnergy } = this.physics.step(dt);
-      this.bendAttr.needsUpdate = true;
+      // Intimate Touch-and-Hold attraction when user holds still on a flower
+      if (
+        this.isPointerDown &&
+        !this.pointerHasDragged &&
+        this.hasHeldWorldPoint
+      ) {
+        const holdSec = (performance.now() - this.pointerDownTime) / 1000;
+        if (holdSec > 0.22) {
+          this.physics.applyHoldAttraction(
+            this.heldWorldPoint.x,
+            this.heldWorldPoint.z,
+            dt,
+            this.heldFlowerId ?? undefined,
+          );
+          const nowMs = performance.now();
+          if (nowMs - this.lastHoldParticleTime > 120) {
+            this.lastHoldParticleTime = nowMs;
+            this.particleHandles.emitFlowerBurst(
+              this.heldWorldPoint.x,
+              Math.max(0.35, this.heldWorldPoint.y),
+              this.heldWorldPoint.z,
+              4,
+              0.65,
+              holdSec > 0.8 && Math.random() < 0.2,
+            );
+            const pan = (this.pointerCurrentPos.x / window.innerWidth - 0.5) * 1.4;
+            this.audio.playFlowerTouch(0.35, pan, true);
+          }
+        }
+      }
 
-      // Update flower shaders
-      const u = this.flowerMaterials.uniforms;
+      // Step physics & upload dynamic bend/lag buffers for active species
+      const { gustEnergy, spontaneousGust } = this.physics.step(dt);
+      SPECIES_CATALOG.forEach((sp) => {
+        const grp = this.speciesMeshes[sp.id];
+        if (grp.stemInst.count > 0) {
+          grp.bendAttr.needsUpdate = true;
+          grp.lagAttr.needsUpdate = true;
+        }
+      });
+
+      if (spontaneousGust) {
+        const f =
+          this.physics.flowers[
+            Math.floor(Math.random() * this.physics.flowers.length)
+          ];
+        if (f) {
+          const sp = SPECIES_MAP[f.speciesId];
+          this.particleHandles.emitFlowerBurst(
+            f.x,
+            f.y + sp.headPivotY * f.scale,
+            f.z,
+            8,
+            0.9,
+            false,
+          );
+        }
+      }
+
+      // Update shared flower uniforms
+      const u = this.flowerMaterials.sharedUniforms;
       u.uTime.value = elapsed;
-      u.uWindStrength.value =
-        0.22 +
-        Math.hypot(this.smoothTiltX, this.smoothTiltY) * 0.45 +
-        gustEnergy * 0.9;
-      u.uWindDir.value
-        .set(0.82 + this.smoothTiltX * 0.65, 0.45 + this.smoothTiltY * 0.65)
-        .normalize();
+      u.uWindStrength.value = this.physics.currentWindStrength;
+      u.uWindDir.value.set(
+        this.physics.currentWindDirX,
+        this.physics.currentWindDirZ,
+      );
       u.uAmbientPulse.value =
         0.18 + 0.14 * Math.sin(elapsed * 0.8) + gustEnergy * 0.45;
+      u.uDayFactor.value = this.currentDayFactor;
+      u.uSunDir.value.copy(this.keyLight.position).normalize();
 
-      // Update audio wind
       this.audio.setWindIntensity(u.uWindStrength.value);
 
-      // Update environment & particles
-      this.envHandles.update(elapsed, this.smoothTiltX, this.smoothTiltY, gustEnergy);
+      this.envHandles.update(
+        elapsed,
+        this.smoothTiltX,
+        this.smoothTiltY,
+        gustEnergy,
+        this.currentDayFactor,
+      );
       this.particleHandles.update(
         dt,
         elapsed,
         u.uWindDir.value.x * u.uWindStrength.value,
         u.uWindDir.value.y * u.uWindStrength.value,
         gustEnergy,
+        this.currentDayFactor,
       );
 
-      // Keyboard WASD/Arrow exploration
       this.applyKeyboardNavigation(dt);
 
-      // Smooth damped camera preset / macro focus transitions
       if (this.cameraTweenActive) {
         this.camera.position.x = THREE.MathUtils.damp(
           this.camera.position.x,
@@ -957,7 +1237,6 @@ export class GardenScene {
         }
       }
 
-      // Subtle DoF damping
       if (this.bokehPass) {
         const uniforms = this.bokehPass.uniforms as Record<
           string,
@@ -1012,6 +1291,10 @@ export class GardenScene {
       window.removeEventListener('devicemotion', this.onDeviceMotion);
       window.removeEventListener('deviceorientation', this.onDeviceOrientation);
     }
+
+    SPECIES_CATALOG.forEach((sp) => {
+      this.speciesMeshes[sp.id].geoBundle.dispose();
+    });
 
     this.controls.dispose();
     this.envHandles.dispose();
