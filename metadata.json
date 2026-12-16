@@ -1,0 +1,6 @@
+{
+  "name": "HIGAN — The Living Garden",
+  "description": "An interactive 3D Japanese night garden where hundreds of luminous red spider lilies breathe, sway, and respond to touch, motion, and sound.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
